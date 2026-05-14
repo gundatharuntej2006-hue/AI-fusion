@@ -1,21 +1,26 @@
 import os
 import time
+import logging
 from typing import Any
 
 import httpx
-from fastapi import FastAPI
-from fastapi.responses import Response
-from openai import OpenAI
+from fastapi import FastAPI, Response
+from fastapi.responses import RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from pydantic import BaseModel, Field
-from pymongo import MongoClient
-from tenacity import retry, stop_after_attempt, wait_exponential
+from motor.motor_asyncio import AsyncIOMotorClient
+from app.config.settings import settings
+from app.ai.llm_provider import llm_provider
 
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 FALLBACK_RESPONSE = "Unable to confidently assess symptoms. Please consult a healthcare professional."
 
-app = FastAPI(title="Healthcare AI Triage Backend", version="0.1.0")
+app = FastAPI(title="Healthcare AI Triage Backend", version="0.2.0")
 
+# Metrics
 REQUEST_COUNT = Counter("backend_request_count", "Backend HTTP request count", ["endpoint"])
 API_LATENCY = Histogram("backend_api_latency_seconds", "Backend API latency", ["endpoint"])
 OPENAI_FAILURES = Counter("openai_api_failures_total", "OpenAI API failures")
@@ -24,11 +29,9 @@ RAG_LATENCY = Histogram("rag_retrieval_latency_seconds", "RAG retrieval latency"
 ACTIVE_SESSIONS = Gauge("active_sessions", "Approximate active chat sessions")
 TRIAGE_RISK_SCORE = Gauge("triage_risk_score", "Latest triage risk score")
 
-
 class ChatRequest(BaseModel):
     session_id: str = Field(default="demo-session")
     message: str
-
 
 class ChatResponse(BaseModel):
     guidance: str
@@ -45,20 +48,11 @@ class ChatResponse(BaseModel):
     safety_actions: list[str]
     telemetry: dict[str, Any]
 
+# MongoDB Client
+mongo_client = AsyncIOMotorClient(settings.mongodb_uri)
+db = mongo_client.get_default_database()
 
-def mongo_client() -> MongoClient:
-    return MongoClient(os.getenv("MONGODB_URI", "mongodb://mongodb:27017/healthcare_ai"))
-
-
-def openai_client() -> OpenAI:
-    return OpenAI(
-        api_key=os.getenv("OPENAI_API_KEY", "missing-key"),
-        timeout=float(os.getenv("OPENAI_TIMEOUT_SECONDS", "20")),
-        max_retries=0,
-    )
-
-
-def emergency_score(message: str) -> int:
+def calculate_emergency_score(message: str) -> int:
     high_risk = ["chest pain", "trouble breathing", "stroke", "severe bleeding", "unconscious", "suicidal"]
     medium_risk = ["fever", "dizzy", "vomiting", "dehydration", "severe pain"]
     text = message.lower()
@@ -66,7 +60,6 @@ def emergency_score(message: str) -> int:
     score += 70 if any(term in text for term in high_risk) else 0
     score += 30 if any(term in text for term in medium_risk) else 0
     return min(score, 100)
-
 
 def detect_language(message: str) -> str:
     text = message.lower()
@@ -78,24 +71,21 @@ def detect_language(message: str) -> str:
         return "Spanish"
     return "English"
 
-
-def risk_level(score: int) -> str:
+def get_risk_level(score: int) -> str:
     if score >= 70:
         return "Escalation Recommended"
     if score >= 30:
         return "Elevated Observation"
     return "Guidance Only"
 
-
-def topology_stage(score: int) -> str:
+def get_topology_stage(score: int) -> str:
     if score >= 70:
         return "Clinical Escalation"
     if score >= 30:
         return "AI Risk Engine"
     return "Patient Voice Intake"
 
-
-def operational_insights(message: str, score: int) -> list[str]:
+def get_operational_insights(message: str, score: int) -> list[str]:
     insights = [
         "Patient-reported symptoms captured for triage review.",
         "Response uses probabilistic language and avoids diagnosis claims.",
@@ -110,8 +100,7 @@ def operational_insights(message: str, score: int) -> list[str]:
         insights.append("Symptom description is brief; request additional onset, duration, severity, and age context.")
     return insights
 
-
-def safety_actions(score: int) -> list[str]:
+def get_safety_actions(score: int) -> list[str]:
     if score >= 70:
         return [
             "Advise immediate emergency care or local emergency services.",
@@ -130,71 +119,45 @@ def safety_actions(score: int) -> list[str]:
         "Keep medical disclaimer visible.",
     ]
 
-
 async def retrieve_context(message: str) -> list[str]:
-    vector_url = os.getenv("VECTOR_SERVICE_URL", "http://vector-service:8001/search")
     start = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=5) as client:
-            response = await client.post(vector_url, json={"query": message, "top_k": 3})
+            response = await client.post(settings.vector_service_url, json={"query": message, "top_k": 3})
             response.raise_for_status()
             data = response.json()
             return [item["text"] for item in data.get("matches", [])]
-    except Exception:
+    except Exception as e:
+        logger.error(f"RAG retrieval failed: {str(e)}")
         return []
     finally:
         RAG_LATENCY.observe(time.perf_counter() - start)
 
-
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=1, max=6))
-def generate_guidance(message: str, context: list[str], score: int) -> str:
-    OPENAI_REQUESTS.inc()
-    prompt = (
-        "You are PulseGuard AI, a healthcare triage and operational intelligence assistant. "
-        "Do not diagnose. Use probabilistic language. Provide symptom guidance, escalation "
-        "recommendations when appropriate, and a short safety disclaimer.\n\n"
-        f"User symptoms: {message}\n"
-        f"Emergency score: {score}/100\n"
-        f"Retrieved medical context: {context}\n"
-    )
-    try:
-        completion = openai_client().chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            messages=[
-                {"role": "system", "content": "Never provide a final medical diagnosis or certainty claim."},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.2,
-        )
-        return completion.choices[0].message.content or FALLBACK_RESPONSE
-    except Exception:
-        OPENAI_FAILURES.inc()
-        raise
-
+@app.get("/")
+async def root():
+    return RedirectResponse(url="/docs")
 
 @app.get("/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     REQUEST_COUNT.labels("/health").inc()
     return {"status": "healthy"}
 
-
 @app.get("/status")
-def status() -> dict[str, Any]:
+async def status() -> dict[str, Any]:
     REQUEST_COUNT.labels("/status").inc()
     checks: dict[str, Any] = {"api": "ok"}
     try:
-        mongo_client().admin.command("ping")
+        await mongo_client.admin.command("ping")
         checks["mongodb"] = "ok"
     except Exception as exc:
         checks["mongodb"] = f"error: {exc.__class__.__name__}"
-    checks["openai_key_configured"] = bool(os.getenv("OPENAI_API_KEY"))
+    checks["openai_key_configured"] = bool(settings.openai_api_key)
+    checks["groq_key_configured"] = bool(settings.groq_api_key)
     return checks
-
 
 @app.get("/metrics")
 def metrics() -> Response:
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
-
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest) -> ChatResponse:
@@ -202,38 +165,46 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     ACTIVE_SESSIONS.inc()
     start = time.perf_counter()
     try:
-        score = emergency_score(payload.message)
+        score = calculate_emergency_score(payload.message)
         TRIAGE_RISK_SCORE.set(score)
         context = await retrieve_context(payload.message)
+        
         try:
-            guidance = generate_guidance(payload.message, context, score)
+            ai_result = await llm_provider.generate_guidance(payload.message, context, score)
+            guidance = ai_result["guidance"]
+            provider_used = ai_result["provider"]
         except Exception:
             guidance = FALLBACK_RESPONSE
-        level = risk_level(score)
+            provider_used = "fallback"
+
+        level = get_risk_level(score)
         recommendation = "Seek emergency care now." if score >= 70 else "Monitor symptoms and consult a clinician if symptoms worsen."
         language = detect_language(payload.message)
-        insights = operational_insights(payload.message, score)
-        actions = safety_actions(score)
+        insights = get_operational_insights(payload.message, score)
+        actions = get_safety_actions(score)
+        
         telemetry = {
             "risk_probability": round(score / 100, 2),
             "rag_context_chunks": len(context),
             "language": language,
-            "care_pathway": topology_stage(score),
+            "care_pathway": get_topology_stage(score),
             "diagnosis_mode": "disabled",
+            "provider_used": provider_used
         }
+        
         try:
-            mongo_client().healthcare_ai.triage_events.insert_one(
-                {
-                    "session_id": payload.session_id,
-                    "message": payload.message,
-                    "score": score,
-                    "risk_level": level,
-                    "language": language,
-                    "created_at": time.time(),
-                }
-            )
-        except Exception:
-            pass
+            await db.triage_events.insert_one({
+                "session_id": payload.session_id,
+                "message": payload.message,
+                "score": score,
+                "risk_level": level,
+                "language": language,
+                "provider_used": provider_used,
+                "created_at": time.time(),
+            })
+        except Exception as e:
+            logger.error(f"Failed to log event to MongoDB: {str(e)}")
+
         return ChatResponse(
             guidance=guidance,
             emergency_score=score,
@@ -243,7 +214,7 @@ async def chat(payload: ChatRequest) -> ChatResponse:
             retrieved_context=context,
             assistant_name="PulseGuard AI",
             language=language,
-            topology_stage=topology_stage(score),
+            topology_stage=get_topology_stage(score),
             clinical_summary=(
                 f"PulseGuard AI identified a {level.lower()} case pattern with a "
                 f"{score}/100 operational risk score. This is triage support, not a diagnosis."
